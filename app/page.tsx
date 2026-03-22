@@ -1,101 +1,212 @@
-import Image from "next/image";
+'use client'
+
+import { useState, useEffect, useCallback, useRef } from 'react'
+import ChatPanel from '@/components/ChatPanel'
+import GamificationPanel from '@/components/GamificationPanel'
+import LevelUpModal from '@/components/LevelUpModal'
+import { Message, UserStats, DEFAULT_STATS } from '@/lib/types'
+import { getUserId } from '@/lib/uuid'
+
+const STORAGE_KEY = 'fitcoach_stats'
+const MESSAGES_KEY = 'fitcoach_messages'
+
+function loadStats(userId: string): UserStats {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as UserStats
+      if (parsed.userId === userId) return parsed
+    }
+  } catch { /* ignore */ }
+  return { userId, ...DEFAULT_STATS }
+}
+
+function saveStats(stats: UserStats) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(stats))
+  } catch { /* ignore */ }
+}
+
+function loadMessages(): Message[] {
+  try {
+    const raw = localStorage.getItem(MESSAGES_KEY)
+    return raw ? JSON.parse(raw) : []
+  } catch {
+    return []
+  }
+}
+
+function saveMessages(messages: Message[]) {
+  try {
+    // Keep last 50 messages in storage
+    const toSave = messages.slice(-50)
+    localStorage.setItem(MESSAGES_KEY, JSON.stringify(toSave))
+  } catch { /* ignore */ }
+}
 
 export default function Home() {
-  return (
-    <div className="grid grid-rows-[20px_1fr_20px] items-center justify-items-center min-h-screen p-8 pb-20 gap-16 sm:p-20 font-[family-name:var(--font-geist-sans)]">
-      <main className="flex flex-col gap-8 row-start-2 items-center sm:items-start">
-        <Image
-          className="dark:invert"
-          src="https://nextjs.org/icons/next.svg"
-          alt="Next.js logo"
-          width={180}
-          height={38}
-          priority
-        />
-        <ol className="list-inside list-decimal text-sm text-center sm:text-left font-[family-name:var(--font-geist-mono)]">
-          <li className="mb-2">
-            Get started by editing{" "}
-            <code className="bg-black/[.05] dark:bg-white/[.06] px-1 py-0.5 rounded font-semibold">
-              app/page.tsx
-            </code>
-            .
-          </li>
-          <li>Save and see your changes instantly.</li>
-        </ol>
+  const [userId] = useState(() =>
+    typeof window !== 'undefined' ? getUserId() : 'server'
+  )
+  const [messages, setMessages] = useState<Message[]>([])
+  const [stats, setStats] = useState<UserStats>({ userId: 'loading', ...DEFAULT_STATS })
+  const [isLoading, setIsLoading] = useState(false)
+  const [levelUpFor, setLevelUpFor] = useState<number | null>(null)
+  const [hydrated, setHydrated] = useState(false)
+  const prevLevelRef = useRef<number>(1)
 
-        <div className="flex gap-4 items-center flex-col sm:flex-row">
-          <a
-            className="rounded-full border border-solid border-transparent transition-colors flex items-center justify-center bg-foreground text-background gap-2 hover:bg-[#383838] dark:hover:bg-[#ccc] text-sm sm:text-base h-10 sm:h-12 px-4 sm:px-5"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert"
-              src="https://nextjs.org/icons/vercel.svg"
-              alt="Vercel logomark"
-              width={20}
-              height={20}
-            />
-            Deploy now
-          </a>
-          <a
-            className="rounded-full border border-solid border-black/[.08] dark:border-white/[.145] transition-colors flex items-center justify-center hover:bg-[#f2f2f2] dark:hover:bg-[#1a1a1a] hover:border-transparent text-sm sm:text-base h-10 sm:h-12 px-4 sm:px-5 sm:min-w-44"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Read our docs
-          </a>
+  // Hydrate from localStorage on mount
+  useEffect(() => {
+    const id = getUserId()
+    const savedStats = loadStats(id)
+    const savedMessages = loadMessages()
+    setStats(savedStats)
+    setMessages(savedMessages)
+    prevLevelRef.current = savedStats.currentLevel
+    setHydrated(true)
+  }, [])
+
+  const sendMessage = useCallback(async (text: string) => {
+    if (isLoading) return
+
+    const userMessage: Message = {
+      id: crypto.randomUUID(),
+      role: 'user',
+      content: text,
+      timestamp: new Date().toISOString(),
+    }
+
+    const updatedMessages = [...messages, userMessage]
+    setMessages(updatedMessages)
+    setIsLoading(true)
+
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId,
+          message: text,
+          conversationHistory: messages.slice(-10),
+          currentStats: stats,
+        }),
+      })
+
+      if (!res.ok) throw new Error('Request failed')
+
+      const data = await res.json()
+
+      const assistantMessage: Message = {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        content: data.reply,
+        timestamp: new Date().toISOString(),
+      }
+
+      const finalMessages = [...updatedMessages, assistantMessage]
+      setMessages(finalMessages)
+      saveMessages(finalMessages)
+
+      // Update stats
+      const newStats: UserStats = { ...data.stats, userId }
+      setStats(newStats)
+      saveStats(newStats)
+
+      // Trigger level-up modal if level increased
+      if (newStats.currentLevel > prevLevelRef.current) {
+        setLevelUpFor(newStats.currentLevel)
+      }
+      prevLevelRef.current = newStats.currentLevel
+
+    } catch {
+      const errorMessage: Message = {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        content: 'Sorry, something went wrong. Please try again.',
+        timestamp: new Date().toISOString(),
+      }
+      const finalMessages = [...updatedMessages, errorMessage]
+      setMessages(finalMessages)
+      saveMessages(finalMessages)
+    } finally {
+      setIsLoading(false)
+    }
+  }, [isLoading, messages, stats, userId])
+
+  if (!hydrated) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-bg-base">
+        <div className="flex items-center gap-3 text-muted">
+          <div className="w-5 h-5 border-2 border-accent/30 border-t-accent rounded-full animate-spin" />
+          <span className="text-sm font-body">Loading FitCoach AI...</span>
         </div>
-      </main>
-      <footer className="row-start-3 flex gap-6 flex-wrap items-center justify-center">
-        <a
-          className="flex items-center gap-2 hover:underline hover:underline-offset-4"
-          href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <Image
-            aria-hidden
-            src="https://nextjs.org/icons/file.svg"
-            alt="File icon"
-            width={16}
-            height={16}
-          />
-          Learn
-        </a>
-        <a
-          className="flex items-center gap-2 hover:underline hover:underline-offset-4"
-          href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <Image
-            aria-hidden
-            src="https://nextjs.org/icons/window.svg"
-            alt="Window icon"
-            width={16}
-            height={16}
-          />
-          Examples
-        </a>
-        <a
-          className="flex items-center gap-2 hover:underline hover:underline-offset-4"
-          href="https://nextjs.org?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <Image
-            aria-hidden
-            src="https://nextjs.org/icons/globe.svg"
-            alt="Globe icon"
-            width={16}
-            height={16}
-          />
-          Go to nextjs.org →
-        </a>
-      </footer>
-    </div>
-  );
+      </div>
+    )
+  }
+
+  return (
+    <>
+      <div className="flex flex-col h-screen bg-bg-base overflow-hidden">
+        {/* Header */}
+        <header className="flex-shrink-0 flex items-center justify-between px-6 py-3.5 border-b border-border bg-bg-surface z-10">
+          <div className="flex items-center gap-3">
+            <div className="w-7 h-7 rounded-lg bg-accent/10 border border-accent/30 flex items-center justify-center">
+              <span className="text-sm">💪</span>
+            </div>
+            <div>
+              <h1 className="text-sm font-display font-bold text-white tracking-tight leading-none">
+                FitCoach <span className="text-accent">AI</span>
+              </h1>
+              <p className="text-[10px] text-muted font-body leading-none mt-0.5">
+                Powered by Groq
+              </p>
+            </div>
+          </div>
+
+          {/* Status indicator */}
+          <div className="flex items-center gap-1.5">
+            <div className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse" />
+            <span className="text-[11px] text-muted font-body">Online</span>
+          </div>
+        </header>
+
+        {/* Main split layout */}
+        <div className="flex flex-1 min-h-0">
+          {/* Chat — 65% on desktop */}
+          <main className="flex-1 min-w-0">
+            <ChatPanel
+              messages={messages}
+              isLoading={isLoading}
+              onSend={sendMessage}
+            />
+          </main>
+
+          {/* Gamification sidebar — 280px fixed on desktop, hidden on mobile */}
+          <div className="hidden md:block w-72 flex-shrink-0">
+            <GamificationPanel stats={stats} />
+          </div>
+        </div>
+
+        {/* Mobile stats bar (visible only on small screens) */}
+        <div className="md:hidden flex-shrink-0 flex items-center gap-4 px-4 py-2 border-t border-border bg-bg-surface text-xs font-body">
+          <span className="text-muted">Lvl <span className="text-accent font-semibold">{stats.currentLevel}</span></span>
+          <div className="flex-1 h-1 bg-bg-elevated rounded-full overflow-hidden">
+            <div
+              className="h-full bg-accent rounded-full transition-all duration-700"
+              style={{ width: `${stats.xpProgress}%` }}
+            />
+          </div>
+          <span className="text-muted">🔥 {stats.currentStreak}</span>
+          <span className="text-muted">{stats.badges.length} badges</span>
+        </div>
+      </div>
+
+      {/* Level-up modal */}
+      <LevelUpModal
+        level={levelUpFor ?? 1}
+        show={levelUpFor !== null}
+        onDismiss={() => setLevelUpFor(null)}
+      />
+    </>
+  )
 }
